@@ -47,71 +47,19 @@ const _audioExts = {
 };
 const _videoExts = {'mp4', 'mkv', 'mov', 'avi', 'webm', '3gp', 'm4v', 'ts', 'flv'};
 
-/// انتخاب چند فایل یا یک پوشه (با زیرپوشه‌ها)
+/// انتخاب چند فایل
 Future<List<PickedMedia>> pickMedia(BuildContext context,
     {required bool video}) async {
-  final choice = await showDialog<String>(
-    context: context,
-    builder: (c) => SimpleDialog(
-      title: const Text('انتخاب از'),
-      children: [
-        SimpleDialogOption(
-          onPressed: () => Navigator.pop(c, 'files'),
-          child: const Text('انتخاب یک یا چند فایل'),
-        ),
-        SimpleDialogOption(
-          onPressed: () => Navigator.pop(c, 'folder'),
-          child: const Text('انتخاب یک پوشه'),
-        ),
-      ],
-    ),
+  final res = await FilePicker.platform.pickFiles(
+    type: video ? FileType.video : FileType.audio,
+    allowMultiple: true,
+    initialDirectory: '/storage/emulated/0/acc-rec',
   );
-  if (choice == null) return [];
-  const start = '/storage/emulated/0/acc-rec';
-  if (choice == 'files') {
-    final res = await FilePicker.platform.pickFiles(
-      type: video ? FileType.video : FileType.audio,
-      allowMultiple: true,
-      initialDirectory: start,
-    );
-    if (res == null) return [];
-    return [
-      for (final f in res.files)
-        if (f.path != null) PickedMedia(f.path!, f.name)
-    ];
-  }
-  final dirPath = await FilePicker.platform.getDirectoryPath(
-    initialDirectory: start,
-  );
-  if (dirPath == null) return [];
-  await Permission.manageExternalStorage.request();
-  final exts = video ? _videoExts : _audioExts;
-  final root = Directory(dirPath);
-  final rootName = dirPath.split('/').where((e) => e.isNotEmpty).last;
-  final out = <PickedMedia>[];
-  try {
-    final list = await root
-        .list(recursive: true, followLinks: false)
-        .where((e) => e is File)
-        .toList();
-    list.sort((a, b) => a.path.compareTo(b.path));
-    for (final e in list) {
-      final name = e.path.split('/').last;
-      final dot = name.lastIndexOf('.');
-      if (dot < 0 || !exts.contains(name.substring(dot + 1).toLowerCase())) {
-        continue;
-      }
-      var rel = e.path.substring(dirPath.length);
-      rel = rel.substring(0, rel.length - name.length);
-      rel = rel.replaceAll(RegExp(r'^/+|/+$'), '');
-      out.add(PickedMedia(e.path, name, rel.isEmpty ? rootName : '$rootName/$rel'));
-    }
-  } catch (_) {}
-  if (out.isEmpty && context.mounted) {
-    ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('در این پوشه فایل مناسبی پیدا نشد')));
-  }
-  return out;
+  if (res == null) return [];
+  return [
+    for (final f in res.files)
+      if (f.path != null) PickedMedia(f.path!, f.name)
+  ];
 }
 
 class AccessibleMediaRecorderApp extends StatelessWidget {
@@ -1530,6 +1478,7 @@ class _ConvOption {
 class _ConvertTabState extends State<ConvertTab> {
   int _mode = 0; // 0 صدا، 1 ویدیو، 2 ویدیو به صدا
   List<PickedMedia> _items = [];
+  final TextEditingController _sub = TextEditingController();
   String? _path;
   String? _name;
   int _size = 0;
@@ -1574,6 +1523,12 @@ class _ConvertTabState extends State<ConvertTab> {
   ];
 
   List<_ConvOption> get _opts => _mode == 1 ? _videoOpts : _audioOpts;
+
+  @override
+  void dispose() {
+    _sub.dispose();
+    super.dispose();
+  }
 
   bool hasUnsavedWork() => _busy;
 
@@ -1647,9 +1602,10 @@ class _ConvertTabState extends State<ConvertTab> {
   // پوشه مقصد هر فایل: اگر از داخل یک پوشه انتخاب شده باشد، در acc-rec
   // پوشه‌ای با همان نام ساخته می‌شود
   Future<Directory> _destDir(PickedMedia it) async {
-    final f = Directory(it.folder == null
+    final sub = _sub.text.trim().replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final f = Directory(sub.isEmpty
         ? '/storage/emulated/0/acc-rec'
-        : '/storage/emulated/0/acc-rec/${it.folder}');
+        : '/storage/emulated/0/acc-rec/$sub');
     if (!await f.exists()) await f.create(recursive: true);
     return f;
   }
@@ -1850,6 +1806,13 @@ class _ConvertTabState extends State<ConvertTab> {
                 ? const Center(child: Text('فایلی انتخاب نشده است'))
                 : ListView(
                     children: [
+                      const SizedBox(height: 8),
+                      TextField(
+                        controller: _sub,
+                        decoration: const InputDecoration(
+                          labelText: 'نام زیرپوشه برای ذخیره (اختیاری)',
+                        ),
+                      ),
                       const SizedBox(height: 8),
                       Semantics(
                         header: true,
