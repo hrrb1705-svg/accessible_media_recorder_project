@@ -34,6 +34,86 @@ Future<void> main() async {
   runApp(const AccessibleMediaRecorderApp());
 }
 
+/// فایل انتخاب‌شده؛ folder فقط وقتی پر است که فایل از داخل یک پوشه آمده باشد
+class PickedMedia {
+  final String path;
+  final String name;
+  final String? folder;
+  PickedMedia(this.path, this.name, [this.folder]);
+}
+
+const _audioExts = {
+  'mp3', 'm4a', 'aac', 'wav', 'ogg', 'opus', 'flac', 'amr', 'wma', '3gp', 'mka'
+};
+const _videoExts = {'mp4', 'mkv', 'mov', 'avi', 'webm', '3gp', 'm4v', 'ts', 'flv'};
+
+/// انتخاب چند فایل یا یک پوشه (با زیرپوشه‌ها)
+Future<List<PickedMedia>> pickMedia(BuildContext context,
+    {required bool video}) async {
+  final choice = await showDialog<String>(
+    context: context,
+    builder: (c) => SimpleDialog(
+      title: const Text('انتخاب از'),
+      children: [
+        SimpleDialogOption(
+          onPressed: () => Navigator.pop(c, 'files'),
+          child: const Text('انتخاب یک یا چند فایل'),
+        ),
+        SimpleDialogOption(
+          onPressed: () => Navigator.pop(c, 'folder'),
+          child: const Text('انتخاب یک پوشه'),
+        ),
+      ],
+    ),
+  );
+  if (choice == null) return [];
+  const start = '/storage/emulated/0/acc-rec';
+  if (choice == 'files') {
+    final res = await FilePicker.platform.pickFiles(
+      type: video ? FileType.video : FileType.audio,
+      allowMultiple: true,
+      initialDirectory: start,
+    );
+    if (res == null) return [];
+    return [
+      for (final f in res.files)
+        if (f.path != null) PickedMedia(f.path!, f.name)
+    ];
+  }
+  final dirPath = await FilePicker.platform.getDirectoryPath(
+    initialDirectory: start,
+  );
+  if (dirPath == null) return [];
+  await Permission.manageExternalStorage.request();
+  final exts = video ? _videoExts : _audioExts;
+  final root = Directory(dirPath);
+  final rootName = dirPath.split('/').where((e) => e.isNotEmpty).last;
+  final out = <PickedMedia>[];
+  try {
+    final list = await root
+        .list(recursive: true, followLinks: false)
+        .where((e) => e is File)
+        .toList();
+    list.sort((a, b) => a.path.compareTo(b.path));
+    for (final e in list) {
+      final name = e.path.split('/').last;
+      final dot = name.lastIndexOf('.');
+      if (dot < 0 || !exts.contains(name.substring(dot + 1).toLowerCase())) {
+        continue;
+      }
+      var rel = e.path.substring(dirPath.length);
+      rel = rel.substring(0, rel.length - name.length);
+      rel = rel.replaceAll(RegExp(r'^/+|/+$'), '');
+      out.add(PickedMedia(e.path, name, rel.isEmpty ? rootName : '$rootName/$rel'));
+    }
+  } catch (_) {}
+  if (out.isEmpty && context.mounted) {
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('در این پوشه فایل مناسبی پیدا نشد')));
+  }
+  return out;
+}
+
 class AccessibleMediaRecorderApp extends StatelessWidget {
   const AccessibleMediaRecorderApp({super.key});
 
@@ -764,6 +844,10 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
   Duration _pos = Duration.zero;
   Duration _len = Duration.zero;
   String? _file;
+  // فهرست فایل‌های انتخاب‌شده برای پخش پشت‌سرهم و شماره‌ی فایل جاری
+  List<String> _queue = [];
+  int _qIndex = 0;
+  bool _advancing = false;
   Duration? _pendingStart;
   // هر قطعه‌ی انتخابی به همراه مسیر فایلی که از آن گرفته شده نگه داشته می‌شود
   // تا با باز کردن فایل تازه، قطعه‌های فایل‌های قبلی پاک نشوند
@@ -797,6 +881,11 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
     // دیگر کار نمی‌کردند چون پخش‌کننده در حالت پایان‌یافته گیر می‌کرد
     _player.onPlayerComplete.listen((_) async {
       if (_isVideo) return;
+      // اگر فایل بعدی در فهرست هست، پخش خودکار ادامه پیدا می‌کند
+      if (_hasNext) {
+        await _goNext(play: true);
+        return;
+      }
       // بعد از پایان، پخش‌کننده را دوباره به فایل وصل می‌کنیم تا پخش مجدد و پرش کار کند
       if (_file != null) {
         try {
@@ -822,6 +911,10 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
     if (value.duration > Duration.zero && value.position >= value.duration) {
       if (!_videoCompletedHandled) {
         _videoCompletedHandled = true;
+        if (_hasNext) {
+          _goNext(play: true);
+          return;
+        }
         controller.seekTo(Duration.zero);
         controller.pause();
       }
@@ -905,6 +998,8 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
     setState(() {
       _isVideo = video;
       _file = null;
+      _queue = [];
+      _qIndex = 0;
       _pendingStart = null;
       _trimmedFile = null;
       _pos = Duration.zero;
@@ -921,6 +1016,8 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
     setState(() {
       _videoController = null;
       _file = null;
+      _queue = [];
+      _qIndex = 0;
       _pendingStart = null;
       _trimmedFile = null;
       _selections.clear();
@@ -930,29 +1027,55 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
     await old?.dispose();
   }
 
-  Future<void> _open() async {
-    final res = await FilePicker.platform.pickFiles(
-      type: _isVideo ? FileType.video : FileType.audio,
-      initialDirectory: '/storage/emulated/0/acc-rec',
-    );
-    if (res != null && res.files.single.path != null) {
-      _file = res.files.single.path;
-      // یک شروع ناتمام از فایل قبلی معنایی در فایل تازه ندارد، لغو می‌شود
-      // اما قطعه‌های قبلاً کامل‌شده از فایل‌های دیگر نگه داشته می‌شوند
-      _pendingStart = null;
-      _trimmedFile = null;
-      try {
-        if (_isVideo) {
-          await _openVideoFile(_file!);
-        } else {
-          await _player.setSource(DeviceFileSource(_file!));
-        }
-      } catch (e) {
-        _snack('خطا در باز کردن فایل');
-        return;
-      }
-      if (mounted) setState(() {});
+  bool get _hasNext => _qIndex + 1 < _queue.length;
+
+  // فایل داده‌شده را بارگذاری می‌کند و در صورت نیاز پخش را شروع می‌کند
+  Future<void> _loadFile(String path, {bool play = false}) async {
+    _file = path;
+    // یک شروع ناتمام از فایل قبلی معنایی در فایل تازه ندارد، لغو می‌شود
+    // اما قطعه‌های قبلاً کامل‌شده از فایل‌های دیگر نگه داشته می‌شوند
+    _pendingStart = null;
+    _trimmedFile = null;
+    _pos = Duration.zero;
+    if (_isVideo) {
+      await _openVideoFile(path);
+      if (play) await _videoController?.play();
+    } else {
+      await _player.stop();
+      await _player.setSource(DeviceFileSource(path));
+      if (play) await _player.resume();
     }
+    if (mounted) setState(() {});
+  }
+
+  // رفتن به فایل بعدی؛ شروع از ابتدای آن
+  Future<void> _goNext({bool? play}) async {
+    if (!_hasNext || _advancing) return;
+    _advancing = true;
+    try {
+      final shouldPlay = play ?? _isPlaying;
+      _qIndex++;
+      await _loadFile(_queue[_qIndex], play: shouldPlay);
+      _snack('فایل ${_qIndex + 1} از ${_queue.length}');
+    } catch (_) {
+      _snack('خطا در باز کردن فایل بعدی');
+    } finally {
+      _advancing = false;
+    }
+  }
+
+  Future<void> _open() async {
+    final picked = await pickMedia(context, video: _isVideo);
+    if (picked.isEmpty) return;
+    _queue = picked.map((e) => e.path).toList();
+    _qIndex = 0;
+    try {
+      await _loadFile(_queue.first);
+    } catch (e) {
+      _snack('خطا در باز کردن فایل');
+      return;
+    }
+    if (_queue.length > 1) _snack('${_queue.length} فایل انتخاب شد');
   }
 
   Future<void> _togglePlay() async {
@@ -1349,6 +1472,17 @@ class _EditTabState extends State<EditTab> with WidgetsBindingObserver {
                 ),
               ),
               Semantics(
+                label: _hasNext
+                    ? 'رفتن به فایل بعدی، فایل ${_qIndex + 1} از ${_queue.length}'
+                    : 'فایل بعدی وجود ندارد',
+                button: true,
+                child: IconButton(
+                  icon: const Icon(Icons.playlist_play),
+                  tooltip: 'فایل بعدی',
+                  onPressed: (_hasNext && !_isBusy) ? () => _goNext() : null,
+                ),
+              ),
+              Semantics(
                 label: 'ذخیره فایل ویرایش‌شده',
                 button: true,
                 child: FilledButton.icon(
@@ -1395,6 +1529,7 @@ class _ConvOption {
 
 class _ConvertTabState extends State<ConvertTab> {
   int _mode = 0; // 0 صدا، 1 ویدیو، 2 ویدیو به صدا
+  List<PickedMedia> _items = [];
   String? _path;
   String? _name;
   int _size = 0;
@@ -1451,6 +1586,7 @@ class _ConvertTabState extends State<ConvertTab> {
     if (_busy || m == _mode) return;
     setState(() {
       _mode = m;
+      _items = [];
       _path = null;
       _name = null;
       _size = 0;
@@ -1468,31 +1604,36 @@ class _ConvertTabState extends State<ConvertTab> {
   }
 
   Future<void> _pick() async {
-    final res = await FilePicker.platform.pickFiles(
-      type: _mode == 0 ? FileType.audio : FileType.video,
-      initialDirectory: '/storage/emulated/0/acc-rec',
-    );
-    if (res == null || res.files.single.path == null) return;
-    final path = res.files.single.path!;
+    final picked = await pickMedia(context, video: _mode != 0);
+    if (picked.isEmpty) return;
+    setState(() => _busy = true);
     double dur = 0;
-    try {
-      final session = await FFprobeKit.getMediaInformation(path);
-      final info = session.getMediaInformation();
-      dur = double.tryParse(info?.getDuration() ?? '') ?? 0;
-    } catch (_) {}
-    final size = await File(path).length();
+    var size = 0;
+    for (final it in picked) {
+      try {
+        final session = await FFprobeKit.getMediaInformation(it.path);
+        final info = session.getMediaInformation();
+        dur += double.tryParse(info?.getDuration() ?? '') ?? 0;
+      } catch (_) {}
+      try {
+        size += await File(it.path).length();
+      } catch (_) {}
+    }
     if (!mounted) return;
     setState(() {
-      _path = path;
-      _name = res.files.single.name;
+      _busy = false;
+      _items = picked;
+      _path = picked.first.path;
+      _name = picked.first.name;
       _size = size;
       _dur = dur;
       _selected = null;
     });
+    if (picked.length > 1) _snack('${picked.length} فایل انتخاب شد');
   }
 
-  String _baseName() {
-    final n = _name ?? 'converted';
+  String _baseName([String? name]) {
+    final n = name ?? _name ?? 'converted';
     final i = n.lastIndexOf('.');
     return i > 0 ? n.substring(0, i) : n;
   }
@@ -1503,12 +1644,26 @@ class _ConvertTabState extends State<ConvertTab> {
     return i >= 0 ? n.substring(i + 1).toUpperCase() : 'نامشخص';
   }
 
+  // پوشه مقصد هر فایل: اگر از داخل یک پوشه انتخاب شده باشد، در acc-rec
+  // پوشه‌ای با همان نام ساخته می‌شود
+  Future<Directory> _destDir(PickedMedia it) async {
+    final f = Directory(it.folder == null
+        ? '/storage/emulated/0/acc-rec'
+        : '/storage/emulated/0/acc-rec/${it.folder}');
+    if (!await f.exists()) await f.create(recursive: true);
+    return f;
+  }
+
   Future<void> _convert() async {
-    if (_path == null || _selected == null || _busy) return;
+    if (_items.isEmpty || _selected == null || _busy) return;
     final opt = _opts[_selected!];
+    AiSettings? settings;
     if (opt.translate) {
-      await _translateAudio(video: _mode == 1);
-      return;
+      settings = await AiSettings.load();
+      if (settings.apiKey.isEmpty) {
+        _snack('ابتدا در تنظیمات کلید API را وارد کنید');
+        return;
+      }
     }
     final granted = await Permission.manageExternalStorage.request();
     if (!granted.isGranted) {
@@ -1516,118 +1671,116 @@ class _ConvertTabState extends State<ConvertTab> {
       return;
     }
     setState(() => _busy = true);
-    try {
-      final folder = Directory('/storage/emulated/0/acc-rec');
-      if (!await folder.exists()) await folder.create(recursive: true);
-      var destPath = '${folder.path}/${_baseName()}.${opt.ext}';
-      var n = 2;
-      while (await File(destPath).exists() || destPath == _path) {
-        destPath = '${folder.path}/${_baseName()}_$n.${opt.ext}';
-        n++;
-      }
-      final tempDir = await getTemporaryDirectory();
-      final tmp =
-          '${tempDir.path}/conv_${DateTime.now().millisecondsSinceEpoch}.${opt.ext}';
-      final session =
-          await FFmpegKit.execute('-y -i "$_path" ${opt.args} "$tmp"');
-      if (!ReturnCode.isSuccess(await session.getReturnCode())) {
-        throw Exception('convert failed');
-      }
-      await File(tmp).copy(destPath);
+    if (opt.translate) {
+      _snack('ترجمه شروع شد. ممکن است چند دقیقه طول بکشد');
+    }
+    var ok = 0;
+    var fail = 0;
+    String lastName = '';
+    for (final it in _items) {
       try {
-        await File(tmp).delete();
-      } catch (_) {}
-      if (!mounted) return;
-      setState(() => _busy = false);
-      _snack('تبدیل انجام شد و در پوشه acc-rec ذخیره شد: '
-          '${destPath.split('/').last}');
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      ErrorLog.add('تبدیل', e);
-      _snack('تبدیل انجام نشد. فایل یا نوع تبدیل مناسب نیست');
+        lastName = opt.translate
+            ? await _translateOne(it, settings!, _mode == 1)
+            : await _convertOne(it, opt);
+        ok++;
+      } catch (e) {
+        fail++;
+        ErrorLog.add(opt.translate ? 'ترجمه' : 'تبدیل', e);
+      }
+    }
+    if (!mounted) return;
+    setState(() => _busy = false);
+    final what = opt.translate ? 'ترجمه' : 'تبدیل';
+    if (_items.length == 1) {
+      _snack(ok == 1
+          ? '$what انجام شد و در پوشه acc-rec ذخیره شد: $lastName'
+          : '$what انجام نشد. از منو، خطاهای اخیر را ببینید');
+    } else {
+      _snack('$what تمام شد. موفق: $ok، ناموفق: $fail. در پوشه acc-rec ذخیره شد');
     }
   }
 
-  Future<void> _translateAudio({bool video = false}) async {
-    final settings = await AiSettings.load();
-    if (settings.apiKey.isEmpty) {
-      _snack('ابتدا در تنظیمات کلید API را وارد کنید');
-      return;
+  Future<String> _convertOne(PickedMedia it, _ConvOption opt) async {
+    final folder = await _destDir(it);
+    final base = _baseName(it.name);
+    var destPath = '${folder.path}/$base.${opt.ext}';
+    var n = 2;
+    while (await File(destPath).exists() || destPath == it.path) {
+      destPath = '${folder.path}/${base}_$n.${opt.ext}';
+      n++;
     }
-    final granted = await Permission.manageExternalStorage.request();
-    if (!granted.isGranted) {
-      _snack('دسترسی به حافظه داده نشد');
-      return;
+    final tempDir = await getTemporaryDirectory();
+    final tmp =
+        '${tempDir.path}/conv_${DateTime.now().millisecondsSinceEpoch}.${opt.ext}';
+    final session =
+        await FFmpegKit.execute('-y -i "${it.path}" ${opt.args} "$tmp"');
+    if (!ReturnCode.isSuccess(await session.getReturnCode())) {
+      throw Exception('convert failed');
     }
-    setState(() => _busy = true);
-    File? small;
+    await File(tmp).copy(destPath);
     try {
-      _snack('ترجمه شروع شد. ممکن است چند دقیقه طول بکشد');
-      final tempDir = await getTemporaryDirectory();
-      final ts = DateTime.now().millisecondsSinceEpoch;
-      // کوچک‌سازی صدا به mp3 تک‌کاناله برای ارسال سریع‌تر
-      final tmpMp3 = '${tempDir.path}/tr_$ts.mp3';
-      final ff = await FFmpegKit.execute(
-          '-y -i "$_path" -vn -ac 1 -c:a libmp3lame -b:a 48k "$tmpMp3"');
-      if (!ReturnCode.isSuccess(await ff.getReturnCode())) {
-        throw Exception('ffmpeg');
-      }
-      small = File(tmpMp3);
-      final ai = AiService(settings);
-      final fa = await ai.transcribe(small);
-      if (fa.trim().isEmpty) {
-        throw Exception('empty');
-      }
-      // متن طولانی به تکه‌های حدود ۳۵۰۰ نویسه تقسیم می‌شود
-      final parts = _chunk(fa, 3500);
-      final buf = StringBuffer();
-      for (final p in parts) {
-        buf.write(await ai.translateToEnglish(p));
-        buf.write(' ');
-      }
-      final en = buf.toString().trim();
-      final folder = Directory('/storage/emulated/0/acc-rec');
-      if (!await folder.exists()) await folder.create(recursive: true);
-      final ext = video ? 'mp4' : 'mp3';
-      var destPath = '${folder.path}/${_baseName()}_en.$ext';
-      var n = 2;
-      while (await File(destPath).exists()) {
-        destPath = '${folder.path}/${_baseName()}_en_$n.$ext';
-        n++;
-      }
-      final speechTmp = '${tempDir.path}/tts_$ts.mp3';
-      await ai.speak(en, File(speechTmp));
-      if (video) {
-        // ویدیو اصلی با تصویر دست‌نخورده و صدای ترجمه‌شده جایگزین می‌شود
-        final muxTmp = '${tempDir.path}/mux_$ts.mp4';
-        final mux = await FFmpegKit.execute(
-            '-y -i "$_path" -i "$speechTmp" -map 0:v:0 -map 1:a:0 '
-            '-c:v copy -c:a aac -b:a 96k -shortest -movflags +faststart "$muxTmp"');
-        if (!ReturnCode.isSuccess(await mux.getReturnCode())) {
-          throw Exception('mux');
-        }
-        await File(muxTmp).copy(destPath);
-        try {
-          await File(muxTmp).delete();
-        } catch (_) {}
-      } else {
-        await File(speechTmp).copy(destPath);
-      }
-      try {
-        await File(speechTmp).delete();
-        await small.delete();
-      } catch (_) {}
-      if (!mounted) return;
-      setState(() => _busy = false);
-      _snack('ترجمه انجام شد و در پوشه acc-rec ذخیره شد: '
-          '${destPath.split('/').last}');
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      ErrorLog.add('ترجمه', e);
-      _snack('ترجمه انجام نشد. از منو، خطاهای اخیر را ببینید. کلید، اینترنت یا آدرس سرویس را بررسی کنید');
+      await File(tmp).delete();
+    } catch (_) {}
+    return destPath.split('/').last;
+  }
+
+  Future<String> _translateOne(
+      PickedMedia it, AiSettings settings, bool video) async {
+    final tempDir = await getTemporaryDirectory();
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    // کوچک‌سازی صدا به mp3 تک‌کاناله برای ارسال سریع‌تر
+    final tmpMp3 = '${tempDir.path}/tr_$ts.mp3';
+    final ff = await FFmpegKit.execute(
+        '-y -i "${it.path}" -vn -ac 1 -c:a libmp3lame -b:a 48k "$tmpMp3"');
+    if (!ReturnCode.isSuccess(await ff.getReturnCode())) {
+      throw Exception('ffmpeg');
     }
+    final small = File(tmpMp3);
+    final ai = AiService(settings);
+    final fa = await ai.transcribe(small);
+    if (fa.trim().isEmpty) {
+      throw Exception('empty');
+    }
+    // متن طولانی به تکه‌های حدود ۳۵۰۰ نویسه تقسیم می‌شود
+    final parts = _chunk(fa, 3500);
+    final buf = StringBuffer();
+    for (final p in parts) {
+      buf.write(await ai.translateToEnglish(p));
+      buf.write(' ');
+    }
+    final en = buf.toString().trim();
+    final folder = await _destDir(it);
+    final ext = video ? 'mp4' : 'mp3';
+    final base = _baseName(it.name);
+    var destPath = '${folder.path}/${base}_en.$ext';
+    var n = 2;
+    while (await File(destPath).exists()) {
+      destPath = '${folder.path}/${base}_en_$n.$ext';
+      n++;
+    }
+    final speechTmp = '${tempDir.path}/tts_$ts.mp3';
+    await ai.speak(en, File(speechTmp));
+    if (video) {
+      // ویدیو اصلی با تصویر دست‌نخورده و صدای ترجمه‌شده جایگزین می‌شود
+      final muxTmp = '${tempDir.path}/mux_$ts.mp4';
+      final mux = await FFmpegKit.execute(
+          '-y -i "${it.path}" -i "$speechTmp" -map 0:v:0 -map 1:a:0 '
+          '-c:v copy -c:a aac -b:a 96k -shortest -movflags +faststart "$muxTmp"');
+      if (!ReturnCode.isSuccess(await mux.getReturnCode())) {
+        throw Exception('mux');
+      }
+      await File(muxTmp).copy(destPath);
+      try {
+        await File(muxTmp).delete();
+      } catch (_) {}
+    } else {
+      await File(speechTmp).copy(destPath);
+    }
+    try {
+      await File(speechTmp).delete();
+      await small.delete();
+    } catch (_) {}
+    return destPath.split('/').last;
   }
 
   List<String> _chunk(String text, int size) {
@@ -1679,10 +1832,14 @@ class _ConvertTabState extends State<ConvertTab> {
             Semantics(
               container: true,
               label:
-                  'نام فایل: $_name، نوع: ${_typeName()}، اندازه: ${_fmtSize(_size)}',
+                  _items.length > 1
+                      ? '${_items.length} فایل انتخاب شده، مجموع اندازه: ${_fmtSize(_size)}'
+                      : 'نام فایل: $_name، نوع: ${_typeName()}، اندازه: ${_fmtSize(_size)}',
               child: ExcludeSemantics(
                 child: Text(
-                  '$_name | ${_typeName()} | ${_fmtSize(_size)}',
+                  _items.length > 1
+                      ? '${_items.length} فایل | ${_fmtSize(_size)}'
+                      : '$_name | ${_typeName()} | ${_fmtSize(_size)}',
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1729,7 +1886,7 @@ class _ConvertTabState extends State<ConvertTab> {
               Expanded(
                 child: FilledButton(
                   onPressed:
-                      (_path != null && _selected != null && !_busy)
+                      (_items.isNotEmpty && _selected != null && !_busy)
                           ? _convert
                           : null,
                   child: const Text('انجام شود'),
