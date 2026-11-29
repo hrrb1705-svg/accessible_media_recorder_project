@@ -1478,6 +1478,7 @@ class _ConvOption {
 class _ConvertTabState extends State<ConvertTab> {
   int _mode = 0; // 0 صدا، 1 ویدیو، 2 ویدیو به صدا
   List<PickedMedia> _items = [];
+  int _doneCount = 0;
   final TextEditingController _sub = TextEditingController();
   String? _path;
   String? _name;
@@ -1626,7 +1627,10 @@ class _ConvertTabState extends State<ConvertTab> {
       _snack('دسترسی به حافظه داده نشد');
       return;
     }
-    setState(() => _busy = true);
+    setState(() {
+      _busy = true;
+      _doneCount = 0;
+    });
     if (opt.translate) {
       _snack('ترجمه شروع شد. ممکن است چند دقیقه طول بکشد');
     }
@@ -1643,17 +1647,35 @@ class _ConvertTabState extends State<ConvertTab> {
         fail++;
         ErrorLog.add(opt.translate ? 'ترجمه' : 'تبدیل', e);
       }
+      if (mounted) setState(() => _doneCount++);
     }
     if (!mounted) return;
-    setState(() => _busy = false);
     final what = opt.translate ? 'ترجمه' : 'تبدیل';
+    final String msg;
     if (_items.length == 1) {
-      _snack(ok == 1
+      msg = ok == 1
           ? '$what انجام شد و در پوشه acc-rec ذخیره شد: $lastName'
-          : '$what انجام نشد. از منو، خطاهای اخیر را ببینید');
+          : '$what انجام نشد. از منو، خطاهای اخیر را ببینید';
     } else {
-      _snack('$what تمام شد. موفق: $ok، ناموفق: $fail. در پوشه acc-rec ذخیره شد');
+      msg = '$what تمام شد. موفق: $ok، ناموفق: $fail. در پوشه acc-rec ذخیره شد';
     }
+    setState(() {
+      _busy = false;
+      _selected = null;
+      _sub.clear();
+    });
+    await showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        content: Text(msg),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('باشه'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<String> _convertOne(PickedMedia it, _ConvOption opt) async {
@@ -1833,9 +1855,24 @@ class _ConvertTabState extends State<ConvertTab> {
                   ),
           ),
           if (_busy)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 4),
-              child: Text('در حال تبدیل…'),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Semantics(
+                liveRegion: true,
+                label: 'در حال تبدیل ${_doneCount + 1} از ${_items.length}',
+                child: Column(
+                  children: [
+                    LinearProgressIndicator(
+                      value: _items.isEmpty
+                          ? null
+                          : _doneCount / _items.length,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                        'در حال تبدیل ${_doneCount + 1} از ${_items.length}'),
+                  ],
+                ),
+              ),
             ),
           Row(
             children: [
